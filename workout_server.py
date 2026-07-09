@@ -13,9 +13,13 @@ Env varijable (obavezne):
 
 import calendar
 import os
+import threading
+import time
 from datetime import date, datetime
 
+import httpx
 from pydantic import BaseModel, Field
+from starlette.responses import PlainTextResponse
 from supabase import create_client
 
 from mcp.server.fastmcp import FastMCP
@@ -33,6 +37,37 @@ mcp = FastMCP(
 )
 
 DAY_HEADERS = ["Pon", "Uto", "Sre", "Čet", "Pet", "Sub", "Ned"]
+
+# ── Budni prozor: posle svakog korišćenja server sam sebe drži budnim ──
+KEEP_AWAKE_HOURS = float(os.environ.get("KEEP_AWAKE_HOURS", "2"))
+_awake_until = 0.0
+
+
+def _touch() -> None:
+    """Produži budni prozor — zove se na početku svakog alata."""
+    global _awake_until
+    _awake_until = time.time() + KEEP_AWAKE_HOURS * 3600
+
+
+def _keepalive_loop() -> None:
+    """Na svakih 10 min pingni sopstveni javni URL dok traje budni prozor.
+    Dolazni zahtev resetuje Renderov idle tajmer -> server ne zaspi."""
+    base_url = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+    if not base_url:
+        return  # lokalno pokretanje: nema šta da se održava budnim
+    while True:
+        time.sleep(600)
+        if time.time() < _awake_until:
+            try:
+                httpx.get(f"{base_url}/health", timeout=30)
+            except Exception:
+                pass  # neuspeo ping nije razlog za rušenje servera
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request):
+    return PlainTextResponse("ok")
+
 
 _client = None
 
@@ -77,6 +112,7 @@ def log_workout(
         notes: Opciona beleška.
         workout_date: YYYY-MM-DD. Prazno = danas.
     """
+    _touch()
     if duration_minutes <= 0:
         return "Greška: duration_minutes mora biti veći od 0."
     if workout_date:
@@ -108,6 +144,7 @@ def month_view(year: int = 0, month: int = 0) -> str:
         year: Godina, npr. 2026. 0 = tekuća.
         month: Mesec 1-12. 0 = tekući.
     """
+    _touch()
     today = date.today()
     year = year or today.year
     month = month or today.month
@@ -167,6 +204,7 @@ def exercise_progress(exercise_name: str, limit: int = 10) -> str:
         exercise_name: Ime vežbe; traži se kao podstring, npr. "bench".
         limit: Koliko poslednjih unosa prikazati.
     """
+    _touch()
     needle = exercise_name.lower().strip()
     rows = _db().table("workouts").select("date, exercises").order("date").execute().data
 
@@ -217,6 +255,7 @@ def list_workouts(workout_type: str = "", limit: int = 10) -> str:
         workout_type: Opcioni filter po tipu. Prazno = svi.
         limit: Maksimalan broj rezultata.
     """
+    _touch()
     q = _db().table("workouts").select("*").order("date", desc=True).limit(limit)
     if workout_type:
         q = q.eq("type", workout_type.lower().strip())
@@ -235,6 +274,7 @@ def list_workouts(workout_type: str = "", limit: int = 10) -> str:
 
 
 def main() -> None:
+    threading.Thread(target=_keepalive_loop, daemon=True).start()
     mcp.run(transport="streamable-http")
 
 

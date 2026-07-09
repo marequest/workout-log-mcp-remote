@@ -1,0 +1,2 @@
+mcp[cli]>=1.2.0
+supabase>=2.6.0

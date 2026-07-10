@@ -91,6 +91,10 @@ class Exercise(BaseModel):
     weight_kg: float = Field(default=0, description="Kilaža; 0 za bodyweight")
 
 
+def daysinm(year: int, month: int) -> int:
+    return calendar.monthrange(year, month)[1]
+
+
 def _parse_date(s: str) -> date:
     return datetime.strptime(s, "%Y-%m-%d").date()
 
@@ -157,6 +161,12 @@ def month_view(year: int = 0, month: int = 0) -> str:
         .order("date").execute().data
     )
     trained_days = {_parse_date(r["date"]).day for r in rows}
+    nutri = (
+        _db().table("nutrition").select("*")
+        .gte("date", start).lt("date", end).execute().data
+    )
+    NUTRI_EMOJI = {"zdrava": "🥗", "okej": "😐", "nezdrava": "🍔"}
+    nutri_by_day = {_parse_date(n["date"]).day: NUTRI_EMOJI[n["quality"]] for n in nutri}
 
     out = [f"## {calendar.month_name[month]} {year}", ""]
     out.append("| " + " | ".join(DAY_HEADERS) + " |")
@@ -167,13 +177,20 @@ def month_view(year: int = 0, month: int = 0) -> str:
             if d == 0:
                 cells.append(" ")
             elif d in trained_days:
-                cells.append(f"~~{d}~~ 💪")
+                cells.append(f"~~{d}~~ 💪{nutri_by_day.get(d, '')}")
             else:
-                cells.append(str(d))
+                cells.append(f"{d}{nutri_by_day.get(d, '')}")
         out.append("| " + " | ".join(cells) + " |")
 
     total_min = sum(r["duration_minutes"] for r in rows)
+    q_count = {}
+    for n in nutri:
+        q_count[n["quality"]] = q_count.get(n["quality"], 0) + 1
+    nutri_line = ", ".join(f"{NUTRI_EMOJI[q]} {q}: {c}" for q, c in q_count.items())
+    phase = nutri[-1]["phase"] if nutri else None
     out += ["", f"**{len(rows)} treninga, {total_min} min ukupno.**"]
+    if nutri:
+        out.append(f"Ishrana ({phase}): {nutri_line} — {len(nutri)}/{daysinm(year, month)} dana zabeleženo.")
 
     for r in rows:
         day = _parse_date(r["date"])
@@ -271,6 +288,145 @@ def list_workouts(workout_type: str = "", limit: int = 10) -> str:
             + (f" | {r['notes']}" if r.get("notes") else "")
         )
     return "\n".join(lines)
+
+
+@mcp.tool()
+def log_nutrition(phase: str, quality: str, day: str = "") -> str:
+    """Beleži ishranu za dan: faza (cut/maintain/bulk) i kvalitet (zdrava/okej/nezdrava).
+    Jedan zapis po danu — ponovni upis za isti dan pregazi stari.
+
+    Args:
+        phase: "cut", "maintain" ili "bulk".
+        quality: "zdrava", "okej" ili "nezdrava".
+        day: YYYY-MM-DD. Prazno = danas.
+    """
+    _touch()
+    phase, quality = phase.lower().strip(), quality.lower().strip()
+    if phase not in ("cut", "maintain", "bulk"):
+        return "Greška: phase mora biti cut, maintain ili bulk."
+    if quality not in ("zdrava", "okej", "nezdrava"):
+        return "Greška: quality mora biti zdrava, okej ili nezdrava."
+    day = day or date.today().isoformat()
+    _db().table("nutrition").upsert(
+        {"date": day, "phase": phase, "quality": quality}, on_conflict="date"
+    ).execute()
+    return f"Ishrana za {day}: {quality} ({phase})."
+
+
+@mcp.tool()
+def log_weight(kg: float, day: str = "") -> str:
+    """Beleži telesnu težinu za dan (jedan zapis po danu, ponovni upis pregazi).
+
+    Args:
+        kg: Telesna težina u kilogramima.
+        day: YYYY-MM-DD. Prazno = danas.
+    """
+    _touch()
+    if kg <= 0:
+        return "Greška: kg mora biti veće od 0."
+    day = day or date.today().isoformat()
+    _db().table("body_weight").upsert(
+        {"date": day, "kg": kg}, on_conflict="date"
+    ).execute()
+    return f"Telesna težina za {day}: {kg} kg."
+
+
+@mcp.tool()
+def log_benchmark(
+    exercise: str,
+    weight_kg: float = 0,
+    reps: int = 0,
+    duration_seconds: int = 0,
+    note: str = "",
+    day: str = "",
+) -> str:
+    """Beleži maksimum/test snage za vežbu (npr. max zgibovi, 1RM čučanj, max plank).
+    Nepopunjena polja se ignorišu — upiši samo ono što je mereno.
+
+    Args:
+        exercise: Ime vežbe, npr. "zgibovi", "bench press", "plank".
+        weight_kg: Kilaža ako je vežba sa tegom.
+        reps: Broj ponavljanja ako je merenje po reps.
+        duration_seconds: Trajanje u sekundama (npr. plank).
+        note: Opciona beleška.
+        day: YYYY-MM-DD. Prazno = danas.
+    """
+    _touch()
+    day = day or date.today().isoformat()
+    _db().table("benchmarks").insert({
+        "date": day, "exercise": exercise.lower().strip(),
+        "weight_kg": weight_kg, "reps": reps,
+        "duration_seconds": duration_seconds, "note": note,
+    }).execute()
+    return f"Benchmark upisan: {exercise} za {day}."
+
+
+@mcp.tool()
+def progress_report() -> str:
+    """Izveštaj o napretku: za svaku benchmark vežbu poredi početno i poslednje
+    stanje, plus trend telesne težine. Vrati korisniku NEIZMENJEN markdown."""
+    _touch()
+    rows = _db().table("benchmarks").select("*").order("date").execute().data
+    if not rows:
+        return "Nema benchmarkova. Upiši ih sa log_benchmark."
+
+    by_ex: dict[str, list] = {}
+    for r in rows:
+        by_ex.setdefault(r["exercise"], []).append(r)
+
+    out = ["## Napredak od početnog stanja", ""]
+    out.append("| Vežba | Početak | Sada | Promena |")
+    out.append("|---|---|---|---|")
+    for ex, hist in sorted(by_ex.items()):
+        first, last = hist[0], hist[-1]
+
+        def fmt(r):
+            parts = []
+            if r["weight_kg"]: parts.append(f"{r['weight_kg']:g} kg")
+            if r["reps"]: parts.append(f"{r['reps']} reps")
+            if r["duration_seconds"]: parts.append(f"{r['duration_seconds']} s")
+            return " × ".join(parts) or "—"
+
+        if len(hist) == 1:
+            delta = "još nema novog merenja"
+        else:
+            d_kg = last["weight_kg"] - first["weight_kg"]
+            d_reps = last["reps"] - first["reps"]
+            d_sec = last["duration_seconds"] - first["duration_seconds"]
+            main = d_kg if first["weight_kg"] else (d_sec if first["duration_seconds"] else d_reps)
+            unit = "kg" if first["weight_kg"] else ("s" if first["duration_seconds"] else "reps")
+            delta = f"{'📈 +' if main > 0 else '📉 ' if main < 0 else '➡️ '}{main:g} {unit}" if main else "➡️ isto"
+        flag = " ⚠️" if "slaba" in (first.get("note") or "") else ""
+        out.append(f"| {ex}{flag} | {fmt(first)} | {fmt(last)} | {delta} |")
+
+    weights = _db().table("body_weight").select("*").order("date").execute().data
+    if weights:
+        w_first, w_last = weights[0], weights[-1]
+        out += ["", f"**Telesna težina:** {w_first['kg']} kg ({w_first['date']}) → {w_last['kg']} kg ({w_last['date']})."]
+
+    out += ["", "_⚠️ = označena slaba tačka. Novi max upisuješ sa log_benchmark._"]
+    return "\n".join(out)
+
+
+@mcp.tool()
+def export_data(days: int = 120) -> str:
+    """Vraća sirove podatke kao JSON (za UI aplikaciju, ne za prikaz korisniku):
+    treninzi, ishrana, telesna težina i benchmarkovi za poslednjih N dana.
+
+    Args:
+        days: Broj dana unazad za treninge/ishranu/težinu (benchmarkovi idu svi).
+    """
+    _touch()
+    import json as _json
+    from datetime import timedelta
+    cutoff = (date.today() - timedelta(days=days)).isoformat()
+    db = _db()
+    return _json.dumps({
+        "workouts": db.table("workouts").select("date,type,duration_minutes,notes,exercises").gte("date", cutoff).order("date").execute().data,
+        "nutrition": db.table("nutrition").select("date,phase,quality").gte("date", cutoff).order("date").execute().data,
+        "weight": db.table("body_weight").select("date,kg").gte("date", cutoff).order("date").execute().data,
+        "benchmarks": db.table("benchmarks").select("date,exercise,weight_kg,reps,duration_seconds,note").order("date").execute().data,
+    }, ensure_ascii=False)
 
 
 def main() -> None:
